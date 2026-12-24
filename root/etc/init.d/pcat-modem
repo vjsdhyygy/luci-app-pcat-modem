@@ -1,0 +1,13 @@
+#!/bin/sh /etc/rc.common
+
+START=95
+STOP=10
+
+start() {
+	local enabled
+	enabled=$(uci -q get pcat_modem.main.auto_enable_5g || echo "1")
+	[ "$enabled" = "1" ] || return 0
+
+	# Run asynchronously so boot is never delayed while waiting for USB modem enumeration
+	sh /usr/libexec/pcat-modem-ctl _boot_ensure_5g </dev/null >/dev/null 2>&1 &
+}

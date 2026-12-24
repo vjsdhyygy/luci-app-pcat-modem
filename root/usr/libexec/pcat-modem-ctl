@@ -1,0 +1,1327 @@
+#!/bin/sh
+. /usr/share/libubox/jshn.sh
+
+AT_DEV=$(uci -q get pcat_modem.main.at_device || echo "/dev/ttyUSB2")
+QMI_DEV=$(uci -q get pcat_modem.main.qmi_device || echo "/dev/cdc-wdm0")
+APDU=$(uci -q get pcat_modem.main.lpac_apdu || echo "at")
+AUTO_5G=$(uci -q get pcat_modem.main.auto_enable_5g || echo "1")
+
+if [ ! -c "$AT_DEV" ]; then
+	for p in /dev/ttyUSB2 /dev/ttyUSB3 /dev/ttyUSB1; do
+		[ -c "$p" ] && { AT_DEV="$p"; break; }
+	done
+fi
+
+LPAC_BIN="/usr/lib/lpac"
+[ -x "$LPAC_BIN" ] || LPAC_BIN="/usr/bin/lpac"
+
+LOCK_FILE="/var/lock/pcat-modem.lock"
+JOB_DIR="/tmp/pcat-modem-jobs"
+IMEI_FILE="/etc/pcat-modem-imeis.txt"
+mkdir -p /var/lock "$JOB_DIR"
+
+with_lock() {
+	if command -v flock >/dev/null 2>&1; then
+		(
+			flock -x 9
+			"$@"
+		) 9>"$LOCK_FILE"
+	else
+		"$@"
+	fi
+}
+
+# Try acquiring exclusive lock within $1 seconds; returns 125 if busy
+with_lock_try() {
+	local max_wait="$1"
+	shift
+	if command -v flock >/dev/null 2>&1; then
+		(
+			local i=0
+			while ! flock -xn 9 2>/dev/null; do
+				i=$((i + 1))
+				[ "$i" -ge "$max_wait" ] && exit 125
+				sleep 1
+			done
+			"$@"
+		) 9>"$LOCK_FILE"
+	else
+		"$@"
+	fi
+}
+
+is_pid_alive() {
+	local pid="$1"
+	[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+is_job_running() {
+	local name="$1"
+	local state pid
+	state=$(cat "$JOB_DIR/${name}.state" 2>/dev/null)
+	pid=$(cat "$JOB_DIR/${name}.pid" 2>/dev/null)
+	[ "$state" = "running" ] && is_pid_alive "$pid"
+}
+
+at_raw() {
+	pcat-at "$AT_DEV" "$1" "${2:-2500}" 2>&1
+}
+
+parse_cfun() {
+	printf '%s\n' "$1" | tr -d '\r' | sed -n 's/^+CFUN:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n 1
+}
+
+parse_nr5g_disable() {
+	printf '%s\n' "$1" | tr -d '\r' | sed -n 's/^+QNWPREFCFG:[[:space:]]*"nr5g_disable_mode",[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n 1
+}
+
+parse_imei_15() {
+	printf '%s\n' "$1" | tr -d '\r' | grep -oE '[0-9]{15}' | head -n 1
+}
+
+parse_save_ctrl() {
+	printf '%s\n' "$1" | tr -d '\r' | sed -n 's/^+QNWLOCK:[[:space:]]*"save_ctrl",[[:space:]]*\([0-9]\),[[:space:]]*\([0-9]\).*/\1 \2/p' | head -n 1
+}
+
+is_at_ok() {
+	printf '%s\n' "$1" | tr -d '\r' | grep -q '^OK$'
+}
+
+is_digits() {
+	printf '%s' "$1" | grep -qE '^[0-9]+$'
+}
+
+is_imei_15() {
+	printf '%s' "$1" | grep -qE '^[0-9]{15}$'
+}
+
+json_error() {
+	json_init
+	json_add_boolean ok 0
+	json_add_string error "$1"
+	json_dump
+	echo ""
+}
+
+# ---- eSIM (lpac) ----
+run_lpac_once() {
+	export LPAC_HTTP="curl"
+	export LPAC_CUSTOM_ISD_R_AID="A0000005591010FFFFFFFF8900000100"
+	case "$APDU" in
+		uqmi)
+			LPAC_APDU="uqmi" LPAC_APDU_QMI_DEVICE="$QMI_DEV" LPAC_QMI_DEV="$QMI_DEV" "$LPAC_BIN" "$@" 2>&1
+			;;
+		mbim)
+			LPAC_APDU="mbim" LPAC_APDU_MBIM_DEVICE="$QMI_DEV" LPAC_APDU_MBIM_USE_PROXY="1" "$LPAC_BIN" "$@" 2>&1
+			;;
+		*)
+			pcat-at "$AT_DEV" "ATE0" 800 >/dev/null 2>&1 || true
+			LPAC_APDU="at" LPAC_APDU_AT_DEVICE="$AT_DEV" "$LPAC_BIN" "$@" 2>&1
+			;;
+	esac
+}
+
+run_lpac() {
+	local out
+	out=$(run_lpac_once "$@")
+	if echo "$out" | grep -q '"message":"euicc_init"' && [ "$APDU" = "at" ]; then
+		sleep 1
+		out=$(run_lpac_once "$@")
+	fi
+	printf '%s\n' "$out"
+}
+
+# ---- Boot guard for nr5g_disable_mode=0 ----
+boot_ensure_5g() {
+	local i=0 out cur
+	while [ "$i" -lt 30 ]; do
+		if [ ! -c "$AT_DEV" ]; then
+			for p in /dev/ttyUSB2 /dev/ttyUSB3 /dev/ttyUSB1; do
+				[ -c "$p" ] && { AT_DEV="$p"; break; }
+			done
+		fi
+		if [ -c "$AT_DEV" ]; then
+			out=$(with_lock_try 3 at_raw "AT" 1500)
+			if is_at_ok "$out"; then
+				break
+			fi
+		fi
+		i=$((i + 1))
+		sleep 2
+	done
+	[ -c "$AT_DEV" ] || return 0
+
+	with_lock sh -c '
+		dev="$1"
+		q=$(pcat-at "$dev" '\''AT+QNWPREFCFG="nr5g_disable_mode"'\'' 3000 2>&1)
+		cur=$(printf "%s\n" "$q" | tr -d "\r" | sed -n '\''s/^+QNWPREFCFG:[[:space:]]*"nr5g_disable_mode",[[:space:]]*\([0-9][0-9]*\).*/\1/p'\'' | head -n 1)
+		if [ -n "$cur" ] && [ "$cur" != "0" ]; then
+			pcat-at "$dev" '\''AT+QNWPREFCFG="nr5g_disable_mode",0'\'' 3000 >/dev/null 2>&1
+			logger -t pcat-modem "Auto-restored nr5g_disable_mode from $cur to 0 on $dev"
+		fi
+	' _ "$AT_DEV"
+}
+
+# ---- Status bar snapshot ----
+cmd_status_bar() {
+	local scan_run=0 sel_run=0
+	is_job_running cops_scan && scan_run=1
+	is_job_running cops_select && sel_run=1
+
+	if [ "$scan_run" = "1" ] || [ "$sel_run" = "1" ]; then
+		json_init
+		json_add_boolean ok 1
+		json_add_boolean busy 1
+		json_add_boolean scan_running "$scan_run"
+		json_add_boolean select_running "$sel_run"
+		json_add_string at_device "$AT_DEV"
+		json_add_string auto_enable_5g "$AUTO_5G"
+		json_dump
+		echo ""
+		return 0
+	fi
+
+	local res rc
+	res=$(with_lock_try 3 sh -c '
+		dev="$1"
+		cf=$(pcat-at "$dev" "AT+CFUN?" 2500 2>&1)
+		nr=$(pcat-at "$dev" '\''AT+QNWPREFCFG="nr5g_disable_mode"'\'' 2500 2>&1)
+		cp=$(pcat-at "$dev" "AT+COPS?" 2500 2>&1)
+		printf "===CF===\n%s\n===NR===\n%s\n===CP===\n%s\n" "$cf" "$nr" "$cp"
+	' _ "$AT_DEV")
+	rc=$?
+	if [ "$rc" = "125" ]; then
+		json_init
+		json_add_boolean ok 1
+		json_add_boolean busy 1
+		json_add_boolean scan_running "$scan_run"
+		json_add_boolean select_running "$sel_run"
+		json_add_string at_device "$AT_DEV"
+		json_add_string auto_enable_5g "$AUTO_5G"
+		json_dump
+		echo ""
+		return 0
+	fi
+
+	local cf_part nr_part cp_part cfun nr5g cops_line
+	cf_part=$(printf '%s\n' "$res" | sed -n '/^===CF===$/,/^===NR===$/p' | sed '1d;$d')
+	nr_part=$(printf '%s\n' "$res" | sed -n '/^===NR===$/,/^===CP===$/p' | sed '1d;$d')
+	cp_part=$(printf '%s\n' "$res" | sed -n '/^===CP===$/,$p' | sed '1d')
+	cfun=$(parse_cfun "$cf_part")
+	nr5g=$(parse_nr5g_disable "$nr_part")
+	cops_line=$(printf '%s\n' "$cp_part" | tr -d '\r' | grep '^+COPS:' | head -n 1)
+
+	json_init
+	json_add_boolean ok 1
+	json_add_boolean busy 0
+	json_add_boolean scan_running 0
+	json_add_boolean select_running 0
+	json_add_string cfun "$cfun"
+	json_add_string nr5g_disable_mode "$nr5g"
+	json_add_string cops "$cops_line"
+	json_add_string at_device "$AT_DEV"
+	json_add_string auto_enable_5g "$AUTO_5G"
+	json_dump
+	echo ""
+}
+
+# ---- Info tab snapshot ----
+cmd_info_snapshot() {
+	if is_job_running cops_scan || is_job_running cops_select; then
+		json_init
+		json_add_boolean ok 0
+		json_add_boolean busy 1
+		json_add_string error "当前正在执行网络搜索或选网任务，请稍候或先取消后再刷新。"
+		json_dump
+		echo ""
+		return 0
+	fi
+
+	local out_dir="$JOB_DIR/info_$$"
+	mkdir -p "$out_dir"
+	with_lock_try 6 sh -c '
+		dev="$1"; d="$2"
+		pcat-at "$dev" "ATI" 2500 > "$d/ati" 2>&1
+		pcat-at "$dev" "AT+CGSN" 2500 > "$d/imei" 2>&1
+		pcat-at "$dev" "AT+QCCID" 2500 > "$d/iccid" 2>&1
+		pcat-at "$dev" "AT+CIMI" 2500 > "$d/imsi" 2>&1
+		pcat-at "$dev" "AT+COPS?" 2500 > "$d/cops" 2>&1
+		pcat-at "$dev" "AT+CSQ" 2500 > "$d/csq" 2>&1
+		pcat-at "$dev" '\''AT+QENG="servingcell"'\'' 2500 > "$d/qeng" 2>&1
+		pcat-at "$dev" "AT+CGPADDR" 2500 > "$d/ip" 2>&1
+		pcat-at "$dev" "AT+CFUN?" 2500 > "$d/cfun" 2>&1
+		pcat-at "$dev" '\''AT+QNWPREFCFG="nr5g_disable_mode"'\'' 2500 > "$d/nr5g" 2>&1
+	' _ "$AT_DEV" "$out_dir"
+	local rc=$?
+	if [ "$rc" = "125" ]; then
+		rm -rf "$out_dir"
+		json_error "串口正忙，请稍后重试。"
+		return 0
+	fi
+
+	json_init
+	json_add_boolean ok 1
+	json_add_string ati "$(cat "$out_dir/ati" 2>/dev/null)"
+	json_add_string imei "$(cat "$out_dir/imei" 2>/dev/null)"
+	json_add_string iccid "$(cat "$out_dir/iccid" 2>/dev/null)"
+	json_add_string imsi "$(cat "$out_dir/imsi" 2>/dev/null)"
+	json_add_string cops "$(cat "$out_dir/cops" 2>/dev/null)"
+	json_add_string csq "$(cat "$out_dir/csq" 2>/dev/null)"
+	json_add_string qeng "$(cat "$out_dir/qeng" 2>/dev/null)"
+	json_add_string ip "$(cat "$out_dir/ip" 2>/dev/null)"
+	json_add_string cfun "$(cat "$out_dir/cfun" 2>/dev/null)"
+	json_add_string nr5g "$(cat "$out_dir/nr5g" 2>/dev/null)"
+	json_dump
+	echo ""
+	rm -rf "$out_dir"
+}
+
+# ---- Flight mode / CFUN ----
+cmd_cfun_set() {
+	local mode="$1"
+	if is_job_running cops_scan || is_job_running cops_select; then
+		json_error "当前正在执行搜网或选网任务，请先取消后再切换模式。"
+		return 0
+	fi
+
+	local raw="" ok=0 cur=""
+	case "$mode" in
+		0|1|4)
+			raw=$(with_lock at_raw "AT+CFUN=$mode" 15000)
+			if is_at_ok "$raw"; then
+				ok=1
+			fi
+			sleep 1
+			cur=$(parse_cfun "$(with_lock at_raw "AT+CFUN?" 3000)")
+			;;
+		rf_reset)
+			local r1 r2
+			r1=$(with_lock at_raw "AT+CFUN=4" 15000)
+			sleep 2
+			r2=$(with_lock at_raw "AT+CFUN=1" 15000)
+			raw=$(printf '%s\n---\n%s' "$r1" "$r2")
+			if is_at_ok "$r2"; then
+				ok=1
+			fi
+			cur=$(parse_cfun "$(with_lock at_raw "AT+CFUN?" 3000)")
+			;;
+		reboot)
+			raw=$(with_lock at_raw "AT+CFUN=1,1" 10000)
+			if is_at_ok "$raw" || [ -z "$raw" ]; then
+				ok=1
+			fi
+			cur="rebooting"
+			;;
+		*)
+			json_error "不支持的 CFUN 模式: $mode"
+			return 0
+			;;
+	esac
+
+	json_init
+	json_add_boolean ok "$ok"
+	json_add_string mode "$mode"
+	json_add_string cfun "$cur"
+	json_add_string raw "$raw"
+	json_dump
+	echo ""
+}
+
+# ---- 5G Disable Mode (Feature E) ----
+cmd_nr5g_set() {
+	local val="$1"
+	case "$val" in
+		0|1|2) ;;
+		*) json_error "nr5g_disable_mode 仅支持 0、1、2"; return 0 ;;
+	esac
+	if is_job_running cops_scan || is_job_running cops_select; then
+		json_error "当前正在执行搜网或选网任务，请稍候再试。"
+		return 0
+	fi
+
+	local raw cur ok=0
+	raw=$(with_lock at_raw "AT+QNWPREFCFG=\"nr5g_disable_mode\",$val" 3000)
+	is_at_ok "$raw" && ok=1
+	cur=$(parse_nr5g_disable "$(with_lock at_raw 'AT+QNWPREFCFG="nr5g_disable_mode"' 3000)")
+
+	json_init
+	json_add_boolean ok "$ok"
+	json_add_string nr5g_disable_mode "$cur"
+	json_add_string raw "$raw"
+	json_dump
+	echo ""
+}
+
+cmd_set_auto_5g() {
+	local val="$1"
+	case "$val" in
+		0|1) ;;
+		*) json_error "auto_enable_5g 仅支持 0 或 1"; return 0 ;;
+	esac
+	uci set pcat_modem.main.auto_enable_5g="$val"
+	uci commit pcat_modem
+	if [ -x /etc/init.d/pcat-modem ]; then
+		if [ "$val" = "1" ]; then
+			/etc/init.d/pcat-modem enable >/dev/null 2>&1 || true
+		else
+			/etc/init.d/pcat-modem disable >/dev/null 2>&1 || true
+		fi
+	fi
+	json_init
+	json_add_boolean ok 1
+	json_add_string auto_enable_5g "$val"
+	json_dump
+	echo ""
+}
+
+# ---- Feature A: Async Network Scan (AT+COPS=?) ----
+cmd_cops_scan_start() {
+	if is_job_running cops_scan; then
+		cmd_cops_scan_status
+		return 0
+	fi
+	if is_job_running cops_select; then
+		json_error "当前正在执行选网操作，请等待完成后再搜网。"
+		return 0
+	fi
+
+	local now
+	now=$(date +%s)
+	printf 'running\n' > "$JOB_DIR/cops_scan.state"
+	printf '%s\n' "$now" > "$JOB_DIR/cops_scan.started"
+	rm -f "$JOB_DIR/cops_scan.finished" "$JOB_DIR/cops_scan.out" "$JOB_DIR/cops_scan.atpid" "$JOB_DIR/cops_scan.pid"
+
+	sh /usr/libexec/pcat-modem-ctl _bg_cops_scan </dev/null >/dev/null 2>&1 &
+	printf '%s\n' "$!" > "$JOB_DIR/cops_scan.pid"
+
+	json_init
+	json_add_boolean ok 1
+	json_add_string status "running"
+	json_add_int started "$now"
+	json_add_int elapsed 0
+	json_dump
+	echo ""
+}
+
+pause_modem_data() {
+	local job="$1"
+	local qpids
+	qpids=$(pidof quectel-cm 2>/dev/null)
+	if [ -n "$qpids" ]; then
+		printf '%s\n' "$qpids" > "$JOB_DIR/${job}.qcm_pid"
+		kill -STOP $qpids 2>/dev/null || true
+	fi
+	pcat-at "$AT_DEV" "AT+CGATT=0" 8000 >/dev/null 2>&1 || true
+}
+
+resume_modem_data() {
+	local job="$1"
+	local qpids
+	pcat-at "$AT_DEV" "AT+CGATT=1" 8000 >/dev/null 2>&1 || true
+	qpids=$(cat "$JOB_DIR/${job}.qcm_pid" 2>/dev/null)
+	if [ -n "$qpids" ]; then
+		kill -CONT $qpids 2>/dev/null || true
+		rm -f "$JOB_DIR/${job}.qcm_pid"
+	fi
+}
+
+bg_cops_scan() {
+	printf '%s\n' "$$" > "$JOB_DIR/cops_scan.pid"
+	(
+		flock -x 9
+		cf=$(pcat-at "$AT_DEV" "AT+CFUN?" 3000 2>&1)
+		cf_val=$(parse_cfun "$cf")
+		if [ "$cf_val" = "4" ] || [ "$cf_val" = "0" ]; then
+			printf 'ERROR: AIRPLANE_MODE (当前处于飞行/最小功能模式 CFUN=%s，请先关闭飞行模式后再搜网)\n' "$cf_val" > "$JOB_DIR/cops_scan.out"
+			printf 'error\n' > "$JOB_DIR/cops_scan.state"
+			date +%s > "$JOB_DIR/cops_scan.finished"
+			rm -f "$JOB_DIR/cops_scan.pid" "$JOB_DIR/cops_scan.atpid"
+			exit 0
+		fi
+
+		# RM520N-GL returns +CME ERROR: 3 on AT+COPS=? while PS bearer is active;
+		# pause quectel-cm and detach PS during scan, then always restore afterwards.
+		pause_modem_data cops_scan
+
+		pcat-at "$AT_DEV" 'AT+COPS=?' 180000 > "$JOB_DIR/cops_scan.out" 2>&1 &
+		atpid=$!
+		printf '%s\n' "$atpid" > "$JOB_DIR/cops_scan.atpid"
+		wait "$atpid"
+
+		resume_modem_data cops_scan
+
+		# Do not overwrite cancelled status if user stopped the scan
+		cur_state=$(cat "$JOB_DIR/cops_scan.state" 2>/dev/null)
+		if [ "$cur_state" = "cancelled" ]; then
+			rm -f "$JOB_DIR/cops_scan.pid" "$JOB_DIR/cops_scan.atpid"
+			exit 0
+		fi
+
+		out=$(cat "$JOB_DIR/cops_scan.out" 2>/dev/null)
+		if printf '%s\n' "$out" | grep -q '+COPS:' || is_at_ok "$out"; then
+			printf 'done\n' > "$JOB_DIR/cops_scan.state"
+		else
+			printf 'error\n' > "$JOB_DIR/cops_scan.state"
+		fi
+		date +%s > "$JOB_DIR/cops_scan.finished"
+		rm -f "$JOB_DIR/cops_scan.pid" "$JOB_DIR/cops_scan.atpid"
+	) 9>"$LOCK_FILE"
+}
+
+cmd_cops_scan_status() {
+	local state started finished pid now elapsed=0 raw=""
+	state=$(cat "$JOB_DIR/cops_scan.state" 2>/dev/null || echo "idle")
+	started=$(cat "$JOB_DIR/cops_scan.started" 2>/dev/null || echo "0")
+	finished=$(cat "$JOB_DIR/cops_scan.finished" 2>/dev/null || echo "0")
+	pid=$(cat "$JOB_DIR/cops_scan.pid" 2>/dev/null)
+	raw=$(cat "$JOB_DIR/cops_scan.out" 2>/dev/null)
+	now=$(date +%s)
+
+	if [ "$state" = "running" ] && ! is_pid_alive "$pid"; then
+		if printf '%s\n' "$raw" | grep -q '+COPS:'; then
+			state="done"
+		else
+			state="error"
+		fi
+		printf '%s\n' "$state" > "$JOB_DIR/cops_scan.state"
+		[ "$finished" = "0" ] && { finished="$now"; printf '%s\n' "$finished" > "$JOB_DIR/cops_scan.finished"; }
+		rm -f "$JOB_DIR/cops_scan.pid" "$JOB_DIR/cops_scan.atpid"
+	fi
+
+	if [ "$state" = "running" ] && [ "$started" -gt 0 ] 2>/dev/null; then
+		elapsed=$((now - started))
+	elif [ "$started" -gt 0 ] 2>/dev/null && [ "$finished" -ge "$started" ] 2>/dev/null; then
+		elapsed=$((finished - started))
+	fi
+
+	json_init
+	json_add_boolean ok 1
+	json_add_string status "$state"
+	json_add_int elapsed "$elapsed"
+	json_add_int started "${started:-0}"
+	json_add_int finished "${finished:-0}"
+	json_add_string raw "$raw"
+	json_dump
+	echo ""
+}
+
+cmd_cops_scan_stop() {
+	local pid atpid
+	printf 'cancelled\n' > "$JOB_DIR/cops_scan.state"
+	date +%s > "$JOB_DIR/cops_scan.finished"
+	atpid=$(cat "$JOB_DIR/cops_scan.atpid" 2>/dev/null)
+	pid=$(cat "$JOB_DIR/cops_scan.pid" 2>/dev/null)
+	[ -n "$atpid" ] && kill "$atpid" 2>/dev/null || true
+	[ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+	rm -f "$JOB_DIR/cops_scan.pid" "$JOB_DIR/cops_scan.atpid"
+	# Always restore PS attach and quectel-cm if scan was paused
+	with_lock_try 3 resume_modem_data cops_scan || {
+		local qpids
+		qpids=$(cat "$JOB_DIR/cops_scan.qcm_pid" 2>/dev/null)
+		[ -n "$qpids" ] && kill -CONT $qpids 2>/dev/null || true
+		rm -f "$JOB_DIR/cops_scan.qcm_pid"
+	}
+
+	json_init
+	json_add_boolean ok 1
+	json_add_string status "cancelled"
+	json_dump
+	echo ""
+}
+
+# ---- Feature A: Async Network Select (AT+COPS=1,2,... / AT+COPS=0) ----
+cmd_cops_select_start() {
+	local mode="$1" numeric="$2" act="$3" cmd=""
+	if is_job_running cops_scan || is_job_running cops_select; then
+		json_error "当前已有搜网或选网任务在运行，请等待完成或先取消。"
+		return 0
+	fi
+
+	case "$mode" in
+		auto)
+			cmd="AT+COPS=0"
+			;;
+		manual)
+			if ! printf '%s' "$numeric" | grep -qE '^[0-9]{5,6}$'; then
+				json_error "无效的运营商 PLMN 数值代码: $numeric"
+				return 0
+			fi
+			if [ -n "$act" ]; then
+				if ! is_digits "$act"; then
+					json_error "无效的接入技术 AcT: $act"
+					return 0
+				fi
+				# Quectel RM520N Manual Note 1: use AcT=12 when selecting 5G SA
+				[ "$act" = "11" ] && act="12"
+				cmd="AT+COPS=1,2,\"$numeric\",$act"
+			else
+				cmd="AT+COPS=1,2,\"$numeric\""
+			fi
+			;;
+		*)
+			json_error "不支持的选网模式: $mode"
+			return 0
+			;;
+	esac
+
+	local now
+	now=$(date +%s)
+	printf 'running\n' > "$JOB_DIR/cops_select.state"
+	printf '%s\n' "$now" > "$JOB_DIR/cops_select.started"
+	printf '%s\n' "$cmd" > "$JOB_DIR/cops_select.cmd"
+	rm -f "$JOB_DIR/cops_select.finished" "$JOB_DIR/cops_select.out" "$JOB_DIR/cops_select.cops" "$JOB_DIR/cops_select.atpid" "$JOB_DIR/cops_select.pid"
+
+	sh /usr/libexec/pcat-modem-ctl _bg_cops_select "$cmd" </dev/null >/dev/null 2>&1 &
+	printf '%s\n' "$!" > "$JOB_DIR/cops_select.pid"
+
+	json_init
+	json_add_boolean ok 1
+	json_add_string status "running"
+	json_add_string cmd "$cmd"
+	json_add_int started "$now"
+	json_dump
+	echo ""
+}
+
+bg_cops_select() {
+	local cmd="$1"
+	printf '%s\n' "$$" > "$JOB_DIR/cops_select.pid"
+	(
+		flock -x 9
+		cf=$(pcat-at "$AT_DEV" "AT+CFUN?" 3000 2>&1)
+		cf_val=$(parse_cfun "$cf")
+		if [ "$cf_val" = "4" ] || [ "$cf_val" = "0" ]; then
+			printf 'ERROR: AIRPLANE_MODE (当前处于飞行/最小功能模式 CFUN=%s，请先关闭飞行模式)\n' "$cf_val" > "$JOB_DIR/cops_select.out"
+			printf 'error\n' > "$JOB_DIR/cops_select.state"
+			date +%s > "$JOB_DIR/cops_select.finished"
+			rm -f "$JOB_DIR/cops_select.pid" "$JOB_DIR/cops_select.atpid"
+			exit 0
+		fi
+
+		pcat-at "$AT_DEV" "$cmd" 180000 > "$JOB_DIR/cops_select.out" 2>&1 &
+		atpid=$!
+		printf '%s\n' "$atpid" > "$JOB_DIR/cops_select.atpid"
+		wait "$atpid"
+
+		out=$(cat "$JOB_DIR/cops_select.out" 2>/dev/null)
+		# Retry once with PS detached if active bearer blocked AT+COPS (+CME ERROR: 3)
+		if printf '%s\n' "$out" | grep -q '+CME ERROR: 3'; then
+			pause_modem_data cops_select
+			pcat-at "$AT_DEV" "$cmd" 180000 > "$JOB_DIR/cops_select.out" 2>&1 &
+			atpid=$!
+			printf '%s\n' "$atpid" > "$JOB_DIR/cops_select.atpid"
+			wait "$atpid"
+			resume_modem_data cops_select
+		fi
+
+		cur_state=$(cat "$JOB_DIR/cops_select.state" 2>/dev/null)
+		if [ "$cur_state" = "cancelled" ]; then
+			rm -f "$JOB_DIR/cops_select.pid" "$JOB_DIR/cops_select.atpid"
+			exit 0
+		fi
+
+		out=$(cat "$JOB_DIR/cops_select.out" 2>/dev/null)
+		if is_at_ok "$out"; then
+			sleep 2
+			pcat-at "$AT_DEV" "AT+COPS?" 3000 > "$JOB_DIR/cops_select.cops" 2>&1
+			printf 'done\n' > "$JOB_DIR/cops_select.state"
+		else
+			printf 'error\n' > "$JOB_DIR/cops_select.state"
+		fi
+		date +%s > "$JOB_DIR/cops_select.finished"
+		rm -f "$JOB_DIR/cops_select.pid" "$JOB_DIR/cops_select.atpid"
+	) 9>"$LOCK_FILE"
+}
+
+cmd_cops_select_status() {
+	local state started finished pid now elapsed=0 raw="" cmd="" cops=""
+	state=$(cat "$JOB_DIR/cops_select.state" 2>/dev/null || echo "idle")
+	started=$(cat "$JOB_DIR/cops_select.started" 2>/dev/null || echo "0")
+	finished=$(cat "$JOB_DIR/cops_select.finished" 2>/dev/null || echo "0")
+	pid=$(cat "$JOB_DIR/cops_select.pid" 2>/dev/null)
+	raw=$(cat "$JOB_DIR/cops_select.out" 2>/dev/null)
+	cmd=$(cat "$JOB_DIR/cops_select.cmd" 2>/dev/null)
+	cops=$(cat "$JOB_DIR/cops_select.cops" 2>/dev/null)
+	now=$(date +%s)
+
+	if [ "$state" = "running" ] && ! is_pid_alive "$pid"; then
+		if is_at_ok "$raw"; then
+			state="done"
+		else
+			state="error"
+		fi
+		printf '%s\n' "$state" > "$JOB_DIR/cops_select.state"
+		[ "$finished" = "0" ] && { finished="$now"; printf '%s\n' "$finished" > "$JOB_DIR/cops_select.finished"; }
+		rm -f "$JOB_DIR/cops_select.pid" "$JOB_DIR/cops_select.atpid"
+	fi
+
+	if [ "$state" = "running" ] && [ "$started" -gt 0 ] 2>/dev/null; then
+		elapsed=$((now - started))
+	elif [ "$started" -gt 0 ] 2>/dev/null && [ "$finished" -ge "$started" ] 2>/dev/null; then
+		elapsed=$((finished - started))
+	fi
+
+	json_init
+	json_add_boolean ok 1
+	json_add_string status "$state"
+	json_add_string cmd "$cmd"
+	json_add_int elapsed "$elapsed"
+	json_add_string raw "$raw"
+	json_add_string cops "$cops"
+	json_dump
+	echo ""
+}
+
+cmd_cops_select_stop() {
+	local pid atpid
+	printf 'cancelled\n' > "$JOB_DIR/cops_select.state"
+	date +%s > "$JOB_DIR/cops_select.finished"
+	atpid=$(cat "$JOB_DIR/cops_select.atpid" 2>/dev/null)
+	pid=$(cat "$JOB_DIR/cops_select.pid" 2>/dev/null)
+	[ -n "$atpid" ] && kill "$atpid" 2>/dev/null || true
+	[ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+	rm -f "$JOB_DIR/cops_select.pid" "$JOB_DIR/cops_select.atpid"
+	with_lock_try 3 resume_modem_data cops_select || {
+		local qpids
+		qpids=$(cat "$JOB_DIR/cops_select.qcm_pid" 2>/dev/null)
+		[ -n "$qpids" ] && kill -CONT $qpids 2>/dev/null || true
+		rm -f "$JOB_DIR/cops_select.qcm_pid"
+	}
+
+	json_init
+	json_add_boolean ok 1
+	json_add_string status "cancelled"
+	json_dump
+	echo ""
+}
+
+# ---- Feature C: Cell Info & Cell Lock/Unlock ----
+cmd_cell_info() {
+	if is_job_running cops_scan || is_job_running cops_select; then
+		json_init
+		json_add_boolean ok 0
+		json_add_boolean busy 1
+		json_add_string error "当前正在执行网络搜索或选网任务，请稍候或先取消后再查询小区。"
+		json_dump
+		echo ""
+		return 0
+	fi
+
+	local out_dir="$JOB_DIR/cell_$$"
+	mkdir -p "$out_dir"
+	with_lock_try 6 sh -c '
+		dev="$1"; d="$2"
+		pcat-at "$dev" '\''AT+QENG="servingcell"'\'' 3000 > "$d/serving" 2>&1
+		pcat-at "$dev" '\''AT+QENG="neighbourcell"'\'' 3000 > "$d/neighbour" 2>&1
+		pcat-at "$dev" "AT+QCAINFO" 3000 > "$d/qcainfo" 2>&1
+		pcat-at "$dev" '\''AT+QNWLOCK="common/4g"'\'' 3000 > "$d/lock4g" 2>&1
+		pcat-at "$dev" '\''AT+QNWLOCK="common/5g"'\'' 3000 > "$d/lock5g" 2>&1
+		pcat-at "$dev" '\''AT+QNWLOCK="save_ctrl"'\'' 3000 > "$d/savectrl" 2>&1
+		pcat-at "$dev" "AT+CFUN?" 2500 > "$d/cfun" 2>&1
+	' _ "$AT_DEV" "$out_dir"
+	local rc=$?
+	if [ "$rc" = "125" ]; then
+		rm -rf "$out_dir"
+		json_error "串口正忙，请稍后重试。"
+		return 0
+	fi
+
+	json_init
+	json_add_boolean ok 1
+	json_add_string servingcell "$(cat "$out_dir/serving" 2>/dev/null)"
+	json_add_string neighbourcell "$(cat "$out_dir/neighbour" 2>/dev/null)"
+	json_add_string qcainfo "$(cat "$out_dir/qcainfo" 2>/dev/null)"
+	json_add_string lock4g "$(cat "$out_dir/lock4g" 2>/dev/null)"
+	json_add_string lock5g "$(cat "$out_dir/lock5g" 2>/dev/null)"
+	json_add_string save_ctrl "$(cat "$out_dir/savectrl" 2>/dev/null)"
+	json_add_string cfun "$(parse_cfun "$(cat "$out_dir/cfun" 2>/dev/null)")"
+	json_dump
+	echo ""
+	rm -rf "$out_dir"
+}
+
+cmd_cell_lock_4g() {
+	local earfcn="$1" pci="$2" save_flag="${3:-0}" rf_reset="${4:-1}"
+	if ! is_digits "$earfcn" || ! is_digits "$pci"; then
+		json_error "EARFCN 和 PCI 必须为非负整数"
+		return 0
+	fi
+	if [ "$pci" -gt 503 ] 2>/dev/null; then
+		json_error "4G LTE PCI 范围应为 0–503"
+		return 0
+	fi
+	[ "$save_flag" = "1" ] || save_flag="0"
+
+	if is_job_running cops_scan || is_job_running cops_select; then
+		json_error "当前正在执行搜网或选网任务，请稍候再试。"
+		return 0
+	fi
+
+	local out_dir="$JOB_DIR/lk4g_$$"
+	mkdir -p "$out_dir"
+	with_lock sh -c '
+		dev="$1"; earfcn="$2"; pci="$3"; sv="$4"; rfr="$5"; d="$6"
+		sc_raw=$(pcat-at "$dev" '\''AT+QNWLOCK="save_ctrl"'\'' 3000 2>&1)
+		cur4g=$(printf "%s\n" "$sc_raw" | tr -d "\r" | sed -n '\''s/^+QNWLOCK:[[:space:]]*"save_ctrl",[[:space:]]*\([0-9]\),[[:space:]]*[0-9].*/\1/p'\'' | head -n 1)
+		cur5g=$(printf "%s\n" "$sc_raw" | tr -d "\r" | sed -n '\''s/^+QNWLOCK:[[:space:]]*"save_ctrl",[[:space:]]*[0-9],[[:space:]]*\([0-9]\).*/\1/p'\'' | head -n 1)
+		[ -z "$cur4g" ] && cur4g=0
+		[ -z "$cur5g" ] && cur5g=0
+		r_sc=""
+		[ "$cur4g" != "$sv" ] && r_sc=$(pcat-at "$dev" "AT+QNWLOCK=\"save_ctrl\",$sv,$cur5g" 3000 2>&1)
+		cmd="AT+QNWLOCK=\"common/4g\",1,$earfcn,$pci"
+		r_lk=$(pcat-at "$dev" "$cmd" 5000 2>&1)
+		printf "%s\n" "$cmd" > "$d/cmd"
+		printf "%s\n%s\n" "$r_sc" "$r_lk" > "$d/raw"
+		if printf "%s\n" "$r_lk" | tr -d "\r" | grep -q "^OK$"; then
+			printf "1\n" > "$d/ok"
+			if [ "$rfr" = "1" ]; then
+				pcat-at "$dev" "AT+CFUN=4" 15000 >/dev/null 2>&1
+				sleep 2
+				pcat-at "$dev" "AT+CFUN=1" 15000 >/dev/null 2>&1
+			fi
+		else
+			printf "0\n" > "$d/ok"
+		fi
+		pcat-at "$dev" '\''AT+QNWLOCK="common/4g"'\'' 3000 > "$d/lock4g" 2>&1
+		pcat-at "$dev" '\''AT+QNWLOCK="save_ctrl"'\'' 3000 > "$d/savectrl" 2>&1
+	' _ "$AT_DEV" "$earfcn" "$pci" "$save_flag" "$rf_reset" "$out_dir"
+
+	json_init
+	json_add_boolean ok "$(cat "$out_dir/ok" 2>/dev/null || echo 0)"
+	json_add_string cmd "$(cat "$out_dir/cmd" 2>/dev/null)"
+	json_add_string raw "$(cat "$out_dir/raw" 2>/dev/null)"
+	json_add_string lock4g "$(cat "$out_dir/lock4g" 2>/dev/null)"
+	json_add_string save_ctrl "$(cat "$out_dir/savectrl" 2>/dev/null)"
+	json_dump
+	echo ""
+	rm -rf "$out_dir"
+}
+
+cmd_cell_lock_5g() {
+	local pci="$1" arfcn="$2" scs="$3" band="$4" save_flag="${5:-0}" rf_reset="${6:-1}"
+	if ! is_digits "$pci" || ! is_digits "$arfcn" || ! is_digits "$band"; then
+		json_error "PCI、ARFCN、Band 必须为非负整数"
+		return 0
+	fi
+	if [ "$pci" -gt 1007 ] 2>/dev/null; then
+		json_error "5G NR PCI 范围应为 0–1007"
+		return 0
+	fi
+	case "$scs" in
+		15|30|60|120) ;;
+		*) json_error "5G 子载波间隔 SCS 必须为 15 / 30 / 60 / 120 (kHz)"; return 0 ;;
+	esac
+	[ "$save_flag" = "1" ] || save_flag="0"
+
+	if is_job_running cops_scan || is_job_running cops_select; then
+		json_error "当前正在执行搜网或选网任务，请稍候再试。"
+		return 0
+	fi
+
+	local out_dir="$JOB_DIR/lk5g_$$"
+	mkdir -p "$out_dir"
+	with_lock sh -c '
+		dev="$1"; pci="$2"; arfcn="$3"; scs="$4"; band="$5"; sv="$6"; rfr="$7"; d="$8"
+		sc_raw=$(pcat-at "$dev" '\''AT+QNWLOCK="save_ctrl"'\'' 3000 2>&1)
+		cur4g=$(printf "%s\n" "$sc_raw" | tr -d "\r" | sed -n '\''s/^+QNWLOCK:[[:space:]]*"save_ctrl",[[:space:]]*\([0-9]\),[[:space:]]*[0-9].*/\1/p'\'' | head -n 1)
+		cur5g=$(printf "%s\n" "$sc_raw" | tr -d "\r" | sed -n '\''s/^+QNWLOCK:[[:space:]]*"save_ctrl",[[:space:]]*[0-9],[[:space:]]*\([0-9]\).*/\1/p'\'' | head -n 1)
+		[ -z "$cur4g" ] && cur4g=0
+		[ -z "$cur5g" ] && cur5g=0
+		r_sc=""
+		[ "$cur5g" != "$sv" ] && r_sc=$(pcat-at "$dev" "AT+QNWLOCK=\"save_ctrl\",$cur4g,$sv" 3000 2>&1)
+		cmd="AT+QNWLOCK=\"common/5g\",$pci,$arfcn,$scs,$band"
+		r_lk=$(pcat-at "$dev" "$cmd" 5000 2>&1)
+		printf "%s\n" "$cmd" > "$d/cmd"
+		printf "%s\n%s\n" "$r_sc" "$r_lk" > "$d/raw"
+		if printf "%s\n" "$r_lk" | tr -d "\r" | grep -q "^OK$"; then
+			printf "1\n" > "$d/ok"
+			if [ "$rfr" = "1" ]; then
+				pcat-at "$dev" "AT+CFUN=4" 15000 >/dev/null 2>&1
+				sleep 2
+				pcat-at "$dev" "AT+CFUN=1" 15000 >/dev/null 2>&1
+			fi
+		else
+			printf "0\n" > "$d/ok"
+		fi
+		pcat-at "$dev" '\''AT+QNWLOCK="common/5g"'\'' 3000 > "$d/lock5g" 2>&1
+		pcat-at "$dev" '\''AT+QNWLOCK="save_ctrl"'\'' 3000 > "$d/savectrl" 2>&1
+	' _ "$AT_DEV" "$pci" "$arfcn" "$scs" "$band" "$save_flag" "$rf_reset" "$out_dir"
+
+	json_init
+	json_add_boolean ok "$(cat "$out_dir/ok" 2>/dev/null || echo 0)"
+	json_add_string cmd "$(cat "$out_dir/cmd" 2>/dev/null)"
+	json_add_string raw "$(cat "$out_dir/raw" 2>/dev/null)"
+	json_add_string lock5g "$(cat "$out_dir/lock5g" 2>/dev/null)"
+	json_add_string save_ctrl "$(cat "$out_dir/savectrl" 2>/dev/null)"
+	json_dump
+	echo ""
+	rm -rf "$out_dir"
+}
+
+cmd_cell_unlock() {
+	local target="${1:-all}" rf_reset="${2:-1}"
+	if is_job_running cops_scan || is_job_running cops_select; then
+		json_error "当前正在执行搜网或选网任务，请稍候再试。"
+		return 0
+	fi
+
+	local out_dir="$JOB_DIR/unlk_$$"
+	mkdir -p "$out_dir"
+	with_lock sh -c '
+		dev="$1"; target="$2"; rfr="$3"; d="$4"
+		sc_raw=$(pcat-at "$dev" '\''AT+QNWLOCK="save_ctrl"'\'' 3000 2>&1)
+		cur4g=$(printf "%s\n" "$sc_raw" | tr -d "\r" | sed -n '\''s/^+QNWLOCK:[[:space:]]*"save_ctrl",[[:space:]]*\([0-9]\),[[:space:]]*[0-9].*/\1/p'\'' | head -n 1)
+		cur5g=$(printf "%s\n" "$sc_raw" | tr -d "\r" | sed -n '\''s/^+QNWLOCK:[[:space:]]*"save_ctrl",[[:space:]]*[0-9],[[:space:]]*\([0-9]\).*/\1/p'\'' | head -n 1)
+		[ -z "$cur4g" ] && cur4g=0
+		[ -z "$cur5g" ] && cur5g=0
+		raw=""
+		ok=1
+		unlock_one() {
+			local kind="$1" q r
+			q=$(pcat-at "$dev" "AT+QNWLOCK=\"$kind\"" 3000 2>&1)
+			if printf "%s\n" "$q" | tr -d "\r" | grep -qE "^\+QNWLOCK:[[:space:]]*\"$kind\",0$"; then
+				printf "%s: already unlocked (0)\n" "$kind"
+				return 0
+			fi
+			r=$(pcat-at "$dev" "AT+QNWLOCK=\"$kind\",0" 5000 2>&1)
+			printf "%s\n" "$r"
+			if printf "%s\n" "$r" | tr -d "\r" | grep -q "^OK$"; then
+				return 0
+			fi
+			# RM520N returns +CME ERROR: 904 when common/5g has no active lock
+			if printf "%s\n" "$r" | tr -d "\r" | grep -q "+CME ERROR: 904"; then
+				q=$(pcat-at "$dev" "AT+QNWLOCK=\"$kind\"" 3000 2>&1)
+				if printf "%s\n" "$q" | tr -d "\r" | grep -qE "^\+QNWLOCK:[[:space:]]*\"$kind\",0$"; then
+					return 0
+				fi
+			fi
+			return 1
+		}
+		case "$target" in
+			4g)
+				r0=""
+				[ "$cur4g" != "0" ] && r0=$(pcat-at "$dev" "AT+QNWLOCK=\"save_ctrl\",0,$cur5g" 3000 2>&1)
+				r1=$(unlock_one "common/4g") || ok=0
+				raw=$(printf "%s\n%s" "$r0" "$r1")
+				;;
+			5g)
+				r0=""
+				[ "$cur5g" != "0" ] && r0=$(pcat-at "$dev" "AT+QNWLOCK=\"save_ctrl\",$cur4g,0" 3000 2>&1)
+				r1=$(unlock_one "common/5g") || ok=0
+				raw=$(printf "%s\n%s" "$r0" "$r1")
+				;;
+			*)
+				r0=""
+				[ "$cur4g" != "0" -o "$cur5g" != "0" ] && r0=$(pcat-at "$dev" '\''AT+QNWLOCK="save_ctrl",0,0'\'' 3000 2>&1)
+				r1=$(unlock_one "common/4g") || ok=0
+				r2=$(unlock_one "common/5g") || ok=0
+				raw=$(printf "%s\n%s\n%s" "$r0" "$r1" "$r2")
+				;;
+		esac
+		if [ "$rfr" = "1" ] && [ "$ok" = "1" ]; then
+			pcat-at "$dev" "AT+CFUN=4" 15000 >/dev/null 2>&1
+			sleep 2
+			pcat-at "$dev" "AT+CFUN=1" 15000 >/dev/null 2>&1
+		fi
+		printf "%s\n" "$ok" > "$d/ok"
+		printf "%s\n" "$raw" > "$d/raw"
+		pcat-at "$dev" '\''AT+QNWLOCK="common/4g"'\'' 3000 > "$d/lock4g" 2>&1
+		pcat-at "$dev" '\''AT+QNWLOCK="common/5g"'\'' 3000 > "$d/lock5g" 2>&1
+		pcat-at "$dev" '\''AT+QNWLOCK="save_ctrl"'\'' 3000 > "$d/savectrl" 2>&1
+	' _ "$AT_DEV" "$target" "$rf_reset" "$out_dir"
+
+	json_init
+	json_add_boolean ok "$(cat "$out_dir/ok" 2>/dev/null || echo 0)"
+	json_add_string raw "$(cat "$out_dir/raw" 2>/dev/null)"
+	json_add_string lock4g "$(cat "$out_dir/lock4g" 2>/dev/null)"
+	json_add_string lock5g "$(cat "$out_dir/lock5g" 2>/dev/null)"
+	json_add_string save_ctrl "$(cat "$out_dir/savectrl" 2>/dev/null)"
+	json_dump
+	echo ""
+	rm -rf "$out_dir"
+}
+
+# ---- Feature B: IMEI Management (/etc/pcat-modem-imeis.txt as IMEI:Note) ----
+imei_file_upsert() {
+	local target_imei="$1"
+	local note="$2"
+	local keep_existing_if_empty="${3:-0}"
+	note=$(printf '%s' "$note" | tr -d '\r\n')
+
+	local tmp="$JOB_DIR/imeis_$$.tmp"
+	local found=0
+	: > "$tmp"
+	if [ -f "$IMEI_FILE" ]; then
+		while IFS= read -r line || [ -n "$line" ]; do
+			line=$(printf '%s' "$line" | tr -d '\r')
+			[ -z "$line" ] && continue
+			local k="${line%%:*}"
+			local v=""
+			case "$line" in
+				*:*) v="${line#*:}" ;;
+			esac
+			if [ "$k" = "$target_imei" ]; then
+				found=1
+				if [ -z "$note" ] && [ "$keep_existing_if_empty" = "1" ]; then
+					printf '%s:%s\n' "$k" "$v" >> "$tmp"
+				else
+					[ -z "$note" ] && note="未命名"
+					printf '%s:%s\n' "$k" "$note" >> "$tmp"
+				fi
+			else
+				printf '%s\n' "$line" >> "$tmp"
+			fi
+		done < "$IMEI_FILE"
+	fi
+	if [ "$found" = "0" ]; then
+		[ -z "$note" ] && note="未命名"
+		printf '%s:%s\n' "$target_imei" "$note" >> "$tmp"
+	fi
+	mv -f "$tmp" "$IMEI_FILE"
+}
+
+cmd_imei_list() {
+	local cur_imei=""
+	if ! is_job_running cops_scan && ! is_job_running cops_select; then
+		local raw_cgsn
+		raw_cgsn=$(with_lock_try 4 at_raw "AT+CGSN" 2500)
+		cur_imei=$(parse_imei_15 "$raw_cgsn")
+		if [ -z "$cur_imei" ]; then
+			raw_cgsn=$(with_lock_try 4 at_raw "AT+EGMR=0,7" 2500)
+			cur_imei=$(parse_imei_15 "$raw_cgsn")
+		fi
+	fi
+
+	# First use: auto capture current IMEI as "<IMEI>:默认IMEI"
+	if [ -n "$cur_imei" ]; then
+		if [ ! -f "$IMEI_FILE" ] || ! grep -qE '^[0-9]{15}:' "$IMEI_FILE" 2>/dev/null; then
+			printf '%s:默认IMEI\n' "$cur_imei" > "$IMEI_FILE"
+		fi
+	fi
+
+	json_init
+	json_add_boolean ok 1
+	json_add_string current_imei "$cur_imei"
+	json_add_string file "$IMEI_FILE"
+	json_add_array items
+	if [ -f "$IMEI_FILE" ]; then
+		while IFS= read -r line || [ -n "$line" ]; do
+			line=$(printf '%s' "$line" | tr -d '\r')
+			[ -z "$line" ] && continue
+			local k="${line%%:*}"
+			local v=""
+			case "$line" in
+				*:*) v="${line#*:}" ;;
+			esac
+			is_imei_15 "$k" || continue
+			json_add_object ""
+			json_add_string imei "$k"
+			json_add_string note "$v"
+			json_close_object
+		done < "$IMEI_FILE"
+	fi
+	json_close_array
+	json_dump
+	echo ""
+}
+
+cmd_imei_save() {
+	local imei="$1" note="$2"
+	if ! is_imei_15 "$imei"; then
+		json_error "IMEI 必须为 15 位纯数字"
+		return 0
+	fi
+	imei_file_upsert "$imei" "$note" 0
+	json_init
+	json_add_boolean ok 1
+	json_add_string imei "$imei"
+	json_add_string note "$note"
+	json_dump
+	echo ""
+}
+
+cmd_imei_delete() {
+	local target_imei="$1"
+	if ! is_imei_15 "$target_imei"; then
+		json_error "无效的 IMEI"
+		return 0
+	fi
+	if [ -f "$IMEI_FILE" ]; then
+		local tmp="$JOB_DIR/imeis_del_$$.tmp"
+		: > "$tmp"
+		while IFS= read -r line || [ -n "$line" ]; do
+			line=$(printf '%s' "$line" | tr -d '\r')
+			[ -z "$line" ] && continue
+			local k="${line%%:*}"
+			[ "$k" = "$target_imei" ] && continue
+			printf '%s\n' "$line" >> "$tmp"
+		done < "$IMEI_FILE"
+		mv -f "$tmp" "$IMEI_FILE"
+	fi
+	json_init
+	json_add_boolean ok 1
+	json_add_string imei "$target_imei"
+	json_dump
+	echo ""
+}
+
+cmd_imei_set() {
+	local imei="$1" note="$2" save_flag="${3:-1}" reboot_flag="${4:-1}"
+	if ! is_imei_15 "$imei"; then
+		json_error "IMEI 必须为 15 位纯数字"
+		return 0
+	fi
+	if is_job_running cops_scan || is_job_running cops_select; then
+		json_error "当前正在执行搜网或选网任务，请先取消后再修改 IMEI。"
+		return 0
+	fi
+
+	# Ensure default IMEI is captured before overwriting for the first time
+	if [ ! -f "$IMEI_FILE" ] || ! grep -qE '^[0-9]{15}:' "$IMEI_FILE" 2>/dev/null; then
+		local orig_imei
+		orig_imei=$(parse_imei_15 "$(with_lock at_raw "AT+CGSN" 2500)")
+		[ -n "$orig_imei" ] && printf '%s:默认IMEI\n' "$orig_imei" > "$IMEI_FILE"
+	fi
+
+	local out_dir="$JOB_DIR/imei_set_$$"
+	mkdir -p "$out_dir"
+	with_lock sh -c '
+		dev="$1"; imei="$2"; rbt="$3"; d="$4"
+		cf_raw=$(pcat-at "$dev" "AT+CFUN?" 2500 2>&1)
+		cur_cf=$(printf "%s\n" "$cf_raw" | tr -d "\r" | sed -n '\''s/^+CFUN:[[:space:]]*\([0-9][0-9]*\).*/\1/p'\'' | head -n 1)
+		r_pre=""
+		if [ "$cur_cf" != "4" ]; then
+			r_pre=$(pcat-at "$dev" "AT+CFUN=4" 15000 2>&1)
+			sleep 1
+		fi
+		r_egmr=$(pcat-at "$dev" "AT+EGMR=1,7,\"$imei\"" 5000 2>&1)
+		r_ver=""
+		r_post=""
+		ok=0
+		rebooted=0
+		if printf "%s\n" "$r_egmr" | tr -d "\r" | grep -q "^OK$"; then
+			ok=1
+			r_ver=$(pcat-at "$dev" "AT+EGMR=0,7" 2500 2>&1)
+			if [ "$rbt" = "1" ]; then
+				r_post=$(pcat-at "$dev" "AT+CFUN=1,1" 10000 2>&1)
+				rebooted=1
+			elif [ "$cur_cf" != "4" ]; then
+				r_post=$(pcat-at "$dev" "AT+CFUN=1" 15000 2>&1)
+			fi
+		else
+			if [ "$cur_cf" != "4" ]; then
+				r_post=$(pcat-at "$dev" "AT+CFUN=1" 15000 2>&1)
+			fi
+		fi
+		printf "%s\n" "$ok" > "$d/ok"
+		printf "%s\n" "$rebooted" > "$d/rebooted"
+		printf "%s\n" "$r_ver" | tr -d "\r" | grep -oE "[0-9]{15}" | head -n 1 > "$d/verified"
+		printf "%s\n%s\n%s\n%s\n" "$r_pre" "$r_egmr" "$r_ver" "$r_post" > "$d/raw"
+	' _ "$AT_DEV" "$imei" "$reboot_flag" "$out_dir"
+
+	local ok
+	ok=$(cat "$out_dir/ok" 2>/dev/null || echo 0)
+	if [ "$ok" = "1" ] && [ "$save_flag" = "1" ]; then
+		imei_file_upsert "$imei" "$note" 1
+	fi
+
+	json_init
+	json_add_boolean ok "$ok"
+	json_add_string imei "$imei"
+	json_add_boolean rebooted "$(cat "$out_dir/rebooted" 2>/dev/null || echo 0)"
+	json_add_string verified_imei "$(cat "$out_dir/verified" 2>/dev/null)"
+	json_add_string raw "$(cat "$out_dir/raw" 2>/dev/null)"
+	json_dump
+	echo ""
+	rm -rf "$out_dir"
+}
+
+# ---- Settings snapshot & Global full band unlock ----
+cmd_settings_info() {
+	if is_job_running cops_scan || is_job_running cops_select; then
+		json_init
+		json_add_boolean ok 0
+		json_add_boolean busy 1
+		json_add_string error "当前正在执行网络搜索或选网任务，请稍候或先取消。"
+		json_dump
+		echo ""
+		return 0
+	fi
+
+	local out_dir="$JOB_DIR/cfg_$$"
+	mkdir -p "$out_dir"
+	with_lock_try 6 sh -c '
+		dev="$1"; d="$2"
+		pcat-at "$dev" '\''AT+QNWPREFCFG="mode_pref"'\'' 2500 > "$d/mode" 2>&1
+		pcat-at "$dev" '\''AT+QNWPREFCFG="nr5g_band"'\'' 2500 > "$d/nr5g" 2>&1
+		pcat-at "$dev" '\''AT+QNWPREFCFG="nsa_nr5g_band"'\'' 2500 > "$d/nsa" 2>&1
+		pcat-at "$dev" '\''AT+QNWPREFCFG="lte_band"'\'' 2500 > "$d/lte" 2>&1
+		pcat-at "$dev" '\''AT+QNWPREFCFG="nr5g_disable_mode"'\'' 2500 > "$d/nr5g_dis" 2>&1
+		pcat-at "$dev" "AT+CFUN?" 2500 > "$d/cfun" 2>&1
+	' _ "$AT_DEV" "$out_dir"
+	local rc=$?
+	if [ "$rc" = "125" ]; then
+		rm -rf "$out_dir"
+		json_error "串口正忙，请稍后重试。"
+		return 0
+	fi
+
+	json_init
+	json_add_boolean ok 1
+	json_add_string mode_pref "$(cat "$out_dir/mode" 2>/dev/null)"
+	json_add_string nr5g_band "$(cat "$out_dir/nr5g" 2>/dev/null)"
+	json_add_string nsa_nr5g_band "$(cat "$out_dir/nsa" 2>/dev/null)"
+	json_add_string lte_band "$(cat "$out_dir/lte" 2>/dev/null)"
+	json_add_string nr5g_disable_raw "$(cat "$out_dir/nr5g_dis" 2>/dev/null)"
+	json_add_string nr5g_disable_mode "$(parse_nr5g_disable "$(cat "$out_dir/nr5g_dis" 2>/dev/null)")"
+	json_add_string cfun "$(parse_cfun "$(cat "$out_dir/cfun" 2>/dev/null)")"
+	json_add_string auto_enable_5g "$AUTO_5G"
+	json_add_string at_device "$AT_DEV"
+	json_add_string qmi_device "$QMI_DEV"
+	json_add_string lpac_apdu "$APDU"
+	json_dump
+	echo ""
+	rm -rf "$out_dir"
+}
+
+cmd_unlock_global_bands() {
+	if is_job_running cops_scan || is_job_running cops_select; then
+		json_error "当前正在执行搜网或选网任务，请稍候再试。"
+		return 0
+	fi
+
+	local raw
+	raw=$(with_lock sh -c '
+		dev="$1"
+		pcat-at "$dev" '\''AT+QNWPREFCFG="mode_pref",AUTO'\'' 3000 2>&1
+		pcat-at "$dev" '\''AT+QNWPREFCFG="nr5g_disable_mode",0'\'' 3000 2>&1
+		pcat-at "$dev" '\''AT+QNWPREFCFG="nr5g_band",1:2:3:5:7:8:12:13:14:18:20:25:26:28:29:30:38:40:41:48:66:70:71:75:76:77:78:79'\'' 3000 2>&1
+		pcat-at "$dev" '\''AT+QNWPREFCFG="nsa_nr5g_band",1:2:3:5:7:8:12:13:14:18:20:25:26:28:29:30:38:40:41:48:66:70:71:75:76:77:78:79'\'' 3000 2>&1
+		pcat-at "$dev" '\''AT+QNWPREFCFG="lte_band",1:2:3:4:5:7:8:12:13:14:17:18:19:20:25:26:28:29:30:32:34:38:39:40:41:42:43:46:48:66:71'\'' 3000 2>&1
+	' _ "$AT_DEV")
+
+	json_init
+	json_add_boolean ok 1
+	json_add_string raw "$raw"
+	json_dump
+	echo ""
+}
+
+case "$1" in
+  at)
+    with_lock_try 8 at_raw "$2" "${3:-2500}"
+    rc=$?
+    [ "$rc" = "125" ] && echo "ERROR: MODEM_BUSY (正在执行搜网或选网，请稍候)"
+    ;;
+  sms_send)
+    with_lock sh -c 'pcat-at "$1" "AT+CMGF=1" 1500 >/dev/null; pcat-at "$1" "AT+CMGS=\"$2\"" 5000 "$3"' _ "$AT_DEV" "$2" "$3"
+    ;;
+  set_cfg)
+    uci set pcat_modem.main.lpac_apdu="$2"
+    uci set pcat_modem.main.at_device="$3"
+    uci set pcat_modem.main.qmi_device="$4"
+    uci commit pcat_modem
+    echo '{"ok":true}'
+    ;;
+  status_bar)
+    cmd_status_bar
+    ;;
+  info_snapshot)
+    cmd_info_snapshot
+    ;;
+  cfun_set)
+    cmd_cfun_set "$2"
+    ;;
+  nr5g_set)
+    cmd_nr5g_set "$2"
+    ;;
+  set_auto_5g)
+    cmd_set_auto_5g "$2"
+    ;;
+  cops_scan_start)
+    cmd_cops_scan_start
+    ;;
+  cops_scan_status)
+    cmd_cops_scan_status
+    ;;
+  cops_scan_stop)
+    cmd_cops_scan_stop
+    ;;
+  _bg_cops_scan)
+    bg_cops_scan
+    ;;
+  cops_select_start)
+    cmd_cops_select_start "$2" "$3" "$4"
+    ;;
+  cops_select_status)
+    cmd_cops_select_status
+    ;;
+  cops_select_stop)
+    cmd_cops_select_stop
+    ;;
+  _bg_cops_select)
+    bg_cops_select "$2"
+    ;;
+  cell_info)
+    cmd_cell_info
+    ;;
+  cell_lock_4g)
+    cmd_cell_lock_4g "$2" "$3" "$4" "$5"
+    ;;
+  cell_lock_5g)
+    cmd_cell_lock_5g "$2" "$3" "$4" "$5" "$6" "$7"
+    ;;
+  cell_unlock)
+    cmd_cell_unlock "$2" "$3"
+    ;;
+  imei_list)
+    cmd_imei_list
+    ;;
+  imei_save)
+    cmd_imei_save "$2" "$3"
+    ;;
+  imei_delete)
+    cmd_imei_delete "$2"
+    ;;
+  imei_set)
+    cmd_imei_set "$2" "$3" "$4" "$5"
+    ;;
+  settings_info)
+    cmd_settings_info
+    ;;
+  unlock_global_bands)
+    cmd_unlock_global_bands
+    ;;
+  _boot_ensure_5g)
+    boot_ensure_5g
+    ;;
+  lpac_info)
+    with_lock run_lpac chip info
+    ;;
+  lpac_list)
+    with_lock run_lpac profile list
+    ;;
+  lpac_enable)
+    with_lock run_lpac profile enable "$2"
+    ;;
+  lpac_disable)
+    with_lock run_lpac profile disable "$2"
+    ;;
+  lpac_nickname)
+    with_lock run_lpac profile nickname "$2" "$3"
+    ;;
+  lpac_delete)
+    with_lock run_lpac profile delete "$2"
+    ;;
+  lpac_download)
+    if [ -n "${3:-}" ]; then
+      with_lock run_lpac profile download -a "$2" -c "$3"
+    else
+      with_lock run_lpac profile download -a "$2"
+    fi
+    ;;
+  *)
+    json_error "unknown command"
+    exit 1
+    ;;
+esac

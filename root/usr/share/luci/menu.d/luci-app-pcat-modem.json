@@ -1,0 +1,13 @@
+{
+  "admin/services/pcatmodem": {
+    "title": "5G 模组与 eSIM",
+    "order": 70,
+    "action": {
+      "type": "view",
+      "path": "pcatmodem/modem"
+    },
+    "depends": {
+      "acl": [ "luci-app-pcat-modem" ]
+    }
+  }
+}

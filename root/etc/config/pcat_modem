@@ -1,0 +1,5 @@
+config pcat_modem 'main'
+	option at_device '/dev/ttyUSB2'
+	option qmi_device '/dev/cdc-wdm0'
+	option lpac_apdu 'at'
+	option auto_enable_5g '1'

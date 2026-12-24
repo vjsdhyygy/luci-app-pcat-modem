@@ -1,0 +1,17 @@
+{
+  "luci-app-pcat-modem": {
+    "description": "Grant access to 5G Modem, SMS and eSIM (lpac)",
+    "read": {
+      "uci": [ "pcat_modem" ],
+      "file": {
+        "/usr/libexec/pcat-modem-ctl": [ "exec" ]
+      }
+    },
+    "write": {
+      "uci": [ "pcat_modem" ],
+      "file": {
+        "/usr/libexec/pcat-modem-ctl": [ "exec" ]
+      }
+    }
+  }
+}
